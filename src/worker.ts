@@ -22,6 +22,7 @@ interface ChatSession {
   sessionId: string;
   agentId: string;
   companyId: string;
+  userId: string;
   createdAt: string;
   lastActivityAt: string;
 }
@@ -31,6 +32,9 @@ interface ChatSession {
 // ---------------------------------------------------------------------------
 
 const HISTORY_SCOPE = "instance" as const;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 20;
+const MAX_PROMPT_LENGTH = 10_000;
 
 function historyKey(sessionId: string): string {
   return `chat:history:${sessionId}`;
@@ -38,6 +42,14 @@ function historyKey(sessionId: string): string {
 
 function sessionKey(sessionId: string): string {
   return `chat:session:${sessionId}`;
+}
+
+function sessionsIndexKey(companyId: string, userId: string): string {
+  return `chat:sessions:${companyId}:${userId}`;
+}
+
+function rateLimitKey(companyId: string, userId: string): string {
+  return `chat:ratelimit:${companyId}:${userId}`;
 }
 
 async function getHistory(ctx: PluginContext, sessionId: string): Promise<ChatMessage[]> {
@@ -76,6 +88,23 @@ async function saveSessionMeta(ctx: PluginContext, meta: ChatSession): Promise<v
     { scopeKind: HISTORY_SCOPE, stateKey: sessionKey(meta.sessionId) },
     meta as unknown,
   );
+  // Maintain per-user sessions index
+  const indexKey = sessionsIndexKey(meta.companyId, meta.userId);
+  const existing = ((await ctx.state.get({ scopeKind: HISTORY_SCOPE, stateKey: indexKey })) as string[]) ?? [];
+  if (!existing.includes(meta.sessionId)) {
+    await ctx.state.set({ scopeKind: HISTORY_SCOPE, stateKey: indexKey }, [meta.sessionId, ...existing]);
+  }
+}
+
+async function checkRateLimit(ctx: PluginContext, companyId: string, userId: string): Promise<void> {
+  const key = rateLimitKey(companyId, userId);
+  const now = Date.now();
+  const timestamps = ((await ctx.state.get({ scopeKind: HISTORY_SCOPE, stateKey: key })) as number[]) ?? [];
+  const recent = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (recent.length >= RATE_LIMIT_MAX) {
+    throw new Error("Rate limit exceeded: max 20 messages per minute");
+  }
+  await ctx.state.set({ scopeKind: HISTORY_SCOPE, stateKey: key }, [...recent, now]);
 }
 
 function generateId(): string {
@@ -89,8 +118,9 @@ function generateId(): string {
 const plugin = definePlugin({
   async setup(ctx) {
     // ── Data: list agents ────────────────────────────────────────────
-    ctx.data.register("agents", async (params) => {
-      const companyId = params?.companyId as string | undefined;
+    ctx.data.register("agents", async (_params) => {
+      // Fix 5: Use caller's companyId — never trust caller-supplied companyId
+      const companyId = ctx.caller.companyId;
       if (!companyId) return { agents: [] };
       const agents = await ctx.agents.list({ companyId });
       return {
@@ -111,6 +141,13 @@ const plugin = definePlugin({
         companyId?: string;
       };
       if (!sessionId || !companyId) return { messages: [] };
+
+      // Fix 1: IDOR — verify caller owns this session
+      const session = await getSessionMeta(ctx, sessionId);
+      if (!session || session.userId !== ctx.caller.userId) {
+        throw new Error("Not authorized to access this session");
+      }
+
       const messages = await getHistory(ctx, sessionId);
       return { messages };
     });
@@ -120,6 +157,20 @@ const plugin = definePlugin({
       const { sessionId } = params as { sessionId?: string };
       if (!sessionId) return null;
       return getSessionMeta(ctx, sessionId);
+    });
+
+    // ── Data: list sessions for a company ────────────────────────────
+    ctx.data.register("sessions", async (_params) => {
+      // Fix 4: Use caller's companyId and userId — only return caller's own sessions
+      const companyId = ctx.caller.companyId;
+      const userId = ctx.caller.userId;
+      if (!companyId || !userId) return { sessions: [] };
+      const indexKey = sessionsIndexKey(companyId, userId);
+      const sessionIds = ((await ctx.state.get({ scopeKind: HISTORY_SCOPE, stateKey: indexKey })) as string[]) ?? [];
+      const sessions = (
+        await Promise.all(sessionIds.map((sid) => getSessionMeta(ctx, sid)))
+      ).filter(Boolean) as ChatSession[];
+      return { sessions };
     });
 
     // ── Action: create a new agent session ───────────────────────────
@@ -137,6 +188,7 @@ const plugin = definePlugin({
         sessionId: session.sessionId,
         agentId,
         companyId,
+        userId: ctx.caller.userId,
         createdAt: new Date().toISOString(),
         lastActivityAt: new Date().toISOString(),
       };
@@ -156,6 +208,20 @@ const plugin = definePlugin({
       if (!agentId || !companyId || !sessionId || !prompt?.trim()) {
         throw new Error("agentId, companyId, sessionId, and prompt are required");
       }
+
+      // Fix 7: Max prompt length
+      if (prompt.length > MAX_PROMPT_LENGTH) {
+        throw new Error(`Message too long (max ${MAX_PROMPT_LENGTH} chars)`);
+      }
+
+      // Fix 2: IDOR — verify caller owns this session
+      const sessionMeta = await getSessionMeta(ctx, sessionId);
+      if (!sessionMeta || sessionMeta.userId !== ctx.caller.userId) {
+        throw new Error("Not authorized to send messages to this session");
+      }
+
+      // Fix 6: Rate limiting — sliding window 20/min per user
+      await checkRateLimit(ctx, ctx.caller.companyId, ctx.caller.userId);
 
       const channel = `agent:${agentId}:${sessionId}`;
       ctx.streams.open(channel, companyId);
@@ -212,7 +278,6 @@ const plugin = definePlugin({
             });
         });
       } catch (err: unknown) {
-        // Emit error on stream so the UI can display it
         const errMsg = err instanceof Error ? err.message : String(err);
         ctx.streams.emit(channel, {
           type: "error",
@@ -263,6 +328,13 @@ const plugin = definePlugin({
     ctx.actions.register("clear-history", async (params) => {
       const { sessionId } = params as { sessionId: string };
       if (!sessionId) throw new Error("sessionId is required");
+
+      // Fix 3: IDOR — verify caller owns this session before clearing
+      const session = await getSessionMeta(ctx, sessionId);
+      if (!session || session.userId !== ctx.caller.userId) {
+        throw new Error("Not authorized to clear history for this session");
+      }
+
       await ctx.state.set(
         { scopeKind: HISTORY_SCOPE, stateKey: historyKey(sessionId) },
         [],
