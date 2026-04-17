@@ -1,0 +1,34 @@
+{
+  "name": "@aimonk/paperclip-plugin-chat",
+  "version": "0.1.0",
+  "description": "Paperclip chat interface plugin — conversational UI for agents",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "paperclip-plugin-chat": "./bin/install.mjs"
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "bin/",
+    "esbuild.config.mjs",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "prepare": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+  },
+  "dependencies": {
+    "@paperclipai/plugin-sdk": "2026.416.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.0",
+    "esbuild": "^0.25.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.3"
+  }
+}
