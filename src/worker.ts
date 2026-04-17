@@ -156,7 +156,9 @@ const plugin = definePlugin({
     ctx.data.register("session", async (params) => {
       const { sessionId } = params as { sessionId?: string };
       if (!sessionId) return null;
-      return getSessionMeta(ctx, sessionId);
+      const meta = await getSessionMeta(ctx, sessionId);
+      if (!meta || meta.userId !== ctx.caller.userId) return null;
+      return meta;
     });
 
     // ── Data: list sessions for a company ────────────────────────────
@@ -175,12 +177,12 @@ const plugin = definePlugin({
 
     // ── Action: create a new agent session ───────────────────────────
     ctx.actions.register("create-session", async (params) => {
-      const { agentId, companyId } = params as {
-        agentId: string;
-        companyId: string;
-      };
-      if (!agentId || !companyId) {
-        throw new Error("agentId and companyId are required");
+      const { agentId } = params as { agentId: string };
+      // Fix #5: always use caller's companyId
+      const companyId = ctx.caller.companyId;
+      const userId = ctx.caller.userId;
+      if (!agentId || !companyId || !userId) {
+        throw new Error("agentId is required and caller must be authenticated");
       }
 
       const session = await ctx.agents.sessions.create(agentId, companyId);
@@ -188,7 +190,7 @@ const plugin = definePlugin({
         sessionId: session.sessionId,
         agentId,
         companyId,
-        userId: ctx.caller.userId,
+        userId,
         createdAt: new Date().toISOString(),
         lastActivityAt: new Date().toISOString(),
       };
@@ -198,15 +200,14 @@ const plugin = definePlugin({
 
     // ── Action: send a message and stream the response ───────────────
     ctx.actions.register("send-message", async (params) => {
-      const { agentId, companyId, sessionId, prompt } = params as {
+      const { agentId, sessionId, prompt } = params as {
         agentId: string;
-        companyId: string;
         sessionId: string;
         prompt: string;
       };
 
-      if (!agentId || !companyId || !sessionId || !prompt?.trim()) {
-        throw new Error("agentId, companyId, sessionId, and prompt are required");
+      if (!agentId || !sessionId || !prompt?.trim()) {
+        throw new Error("agentId, sessionId, and prompt are required");
       }
 
       // Fix 7: Max prompt length
@@ -223,6 +224,8 @@ const plugin = definePlugin({
       // Fix 6: Rate limiting — sliding window 20/min per user
       await checkRateLimit(ctx, ctx.caller.companyId, ctx.caller.userId);
 
+      // Use trusted values from session meta (never caller-supplied companyId/agentId)
+      const companyId = sessionMeta.companyId;
       const channel = `agent:${agentId}:${sessionId}`;
       ctx.streams.open(channel, companyId);
 
@@ -313,12 +316,16 @@ const plugin = definePlugin({
 
     // ── Action: close a session ──────────────────────────────────────
     ctx.actions.register("close-session", async (params) => {
-      const { sessionId, companyId } = params as {
-        sessionId: string;
-        companyId: string;
-      };
+      const { sessionId } = params as { sessionId: string };
+      // Fix #5: use caller's companyId
+      const companyId = ctx.caller.companyId;
       if (!sessionId || !companyId) {
-        throw new Error("sessionId and companyId are required");
+        throw new Error("sessionId is required and caller must be authenticated");
+      }
+      // Ownership check before closing
+      const session = await getSessionMeta(ctx, sessionId);
+      if (!session || session.userId !== ctx.caller.userId) {
+        throw new Error("Not authorized to close this session");
       }
       await ctx.agents.sessions.close(sessionId, companyId);
       return { ok: true };
