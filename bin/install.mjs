@@ -14,6 +14,6 @@ if (!existsSync(dist)) {
   execSync("node esbuild.config.mjs", { cwd: root, stdio: "inherit" });
 }
 
-const manifest = resolve(root, "src/manifest.ts");
 console.log("Installing Paperclip Chat plugin...");
-execSync(`npx paperclipai plugin install --manifest ${manifest}`, { stdio: "inherit" });
+// Install this package itself as a Paperclip plugin
+execSync("npx paperclipai plugin install @aimonk2025/paperclip-plugin-chat", { stdio: "inherit" });
